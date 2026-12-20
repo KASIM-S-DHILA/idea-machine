@@ -1,0 +1,13 @@
+{
+  "name": "idea-machine",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Idea Machine — turns one topic into a complete release kit (titles, description, hashtags, cover art) on Cloudflare Workers.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.176.0"
+  }
+}
