@@ -15,6 +15,7 @@
   const resultsTopic = document.getElementById("results-topic");
   const coverImg = document.getElementById("cover-img");
   const coverMeta = document.getElementById("cover-meta");
+  const coverPanel = coverImg.closest(".cover-panel");
   const titlesList = document.getElementById("titles-list");
   const titlesCount = document.getElementById("titles-count");
   const descriptionText = document.getElementById("description-text");
@@ -167,6 +168,7 @@
     }
 
     const image = payload.image;
+    if (image === null) return { ok: true };
     if (!image || typeof image !== "object") return { ok: false, reason: "cover image was missing" };
     if (typeof image.url === "string") {
       if (!/^https:\/\/image\.pollinations\.ai\/prompt\/\S+$/.test(image.url)) {
@@ -192,10 +194,17 @@
     resultsTopic.textContent = `“${kit.topic}”`;
 
     coverMeta.textContent = "";
-    coverImg.alt = `Generated cover art for the ${kit.kind} “${kit.topic}”`;
-    coverImg.src = kit.image.url
-      ? kit.image.url
-      : `data:${kit.image.mimeType};base64,${kit.image.base64}`;
+    if (kit.image) {
+      coverPanel.hidden = false;
+      coverImg.alt = `Generated cover art for the ${kit.kind} “${kit.topic}”`;
+      coverImg.src = kit.image.url
+        ? kit.image.url
+        : `data:${kit.image.mimeType};base64,${kit.image.base64}`;
+    } else {
+      coverPanel.hidden = true;
+      coverImg.removeAttribute("src");
+      coverImg.alt = "";
+    }
 
     titlesList.replaceChildren(
       ...kit.titles.map((title, index) => {
@@ -414,7 +423,7 @@
   }
 
   copyCover.button.addEventListener("click", async () => {
-    if (!currentKit) return;
+    if (!currentKit || !currentKit.image) return;
     if (currentKit.image.url) {
       try {
         const res = await fetch(currentKit.image.url, { cache: "no-store" });
