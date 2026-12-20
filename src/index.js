@@ -1,5 +1,19 @@
-const TEXT_MODEL = "@cf/openai/gpt-oss-20b";
-const IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
+const GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models";
+const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
+const GROQ_TEXT_MODEL = "qwen/qwen3.8-27b";
+const GROQ_FALLBACK_MODEL = "openai/gpt-oss-20b";
+// Groq's free tier allows 8,000 tokens per minute: one request in flight at a time and a
+// completion cap under 1,200 keep a single generation (initial call + repair retry) inside it.
+const GROQ_MAX_TOKENS = 1100;
+
+const GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models";
+// Picked 2026-12-20 from GET /v1beta/models for this key: the newest image-capable entry (Nano Banana 3)
+// that lists generateContent. The key's free tier currently has zero image quota (429), so requests
+// fall back to Pollinations until billing is enabled.
+const GEMINI_IMAGE_MODEL = "gemini-nano-banana-3";
+const GEMINI_IMAGE_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
+
+const POLLINATIONS_URL = "https://image.pollinations.ai/prompt";
 
 const MAX_TOPIC_LENGTH = 160;
 const MAX_BODY_BYTES = 2048;
@@ -13,8 +27,6 @@ const MAX_HASHTAGS = 15;
 
 // Whole-request budget, kept under the 15s acceptance limit to leave room for network overhead.
 const GENERATION_BUDGET_MS = 13500;
-
-const IMAGE_STEPS = 4;
 
 const SYSTEM_PROMPT =
   "You write YouTube release kits for an independent AI film and music studio. You reply with one strict JSON object and nothing else: no markdown, no code fences, no commentary. Keep internal reasoning brief.";
@@ -230,6 +242,50 @@ function validateKit(data) {
   return { ok: true, kit: { titles, description, hashtags } };
 }
 
+let groqModel = null;
+
+// Resolved once per isolate from the account's model list, so a missing primary model falls back
+// without spending a failed completion call.
+async function resolveGroqModel(env) {
+  if (groqModel) return groqModel;
+  try {
+    const res = await fetch(GROQ_MODELS_URL, {
+      headers: { authorization: `Bearer ${env.GROQ_API_KEY}`, "user-agent": "idea-machine-worker/1.0" },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const ids = new Set((Array.isArray(data && data.data) ? data.data : []).map((entry) => entry && entry.id));
+      if (ids.has(GROQ_TEXT_MODEL)) groqModel = GROQ_TEXT_MODEL;
+      else if (ids.has(GROQ_FALLBACK_MODEL)) groqModel = GROQ_FALLBACK_MODEL;
+    }
+  } catch (err) {
+    console.error("Groq model list call failed:", err && err.message ? err.message : err);
+  }
+  return groqModel || GROQ_TEXT_MODEL;
+}
+
+async function requestGroqCompletion(env, model, messages) {
+  const res = await fetch(GROQ_CHAT_URL, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${env.GROQ_API_KEY}`,
+      "user-agent": "idea-machine-worker/1.0",
+    },
+    body: JSON.stringify({
+      model,
+      messages,
+      temperature: 1.0,
+      max_completion_tokens: GROQ_MAX_TOKENS,
+      // gpt-oss defaults to medium reasoning, which would spend most of the 1,100-token cap before any content.
+      ...(model === GROQ_FALLBACK_MODEL ? { reasoning_effort: "low" } : {}),
+    }),
+  });
+  const raw = await res.text();
+  if (!res.ok) throw new Error(`Groq chat completion returned HTTP ${res.status}: ${raw.slice(0, 200)}`);
+  return JSON.parse(raw);
+}
+
 async function generateText(env, topic, kind, deadline) {
   const baseMessages = buildTextMessages(topic, kind);
   let priorOutput = "";
@@ -250,16 +306,10 @@ async function generateText(env, topic, kind, deadline) {
 
     let result;
     try {
-      // gpt-oss on Workers AI accepts and returns the Responses API shape; reasoning effort is
-      // only honoured in this shape (the chat-style `messages` input ignores it and burns the budget).
+      // Groq calls stay strictly sequential: the model lookup finishes before the completion call,
+      // and the repair attempt only starts after this one resolves.
       result = await withDeadline(
-        () =>
-          env.AI.run(TEXT_MODEL, {
-            input: messages,
-            temperature: 1.0,
-            max_output_tokens: 2560,
-            reasoning: { effort: "low" },
-          }),
+        async () => requestGroqCompletion(env, await resolveGroqModel(env), messages),
         deadline,
         "timeout",
       );
@@ -294,28 +344,56 @@ function sniffImageMime(base64) {
   return "image/jpeg";
 }
 
+async function requestGeminiImage(env, prompt) {
+  const res = await fetch(`${GEMINI_MODELS_URL}/${GEMINI_IMAGE_MODEL}:generateContent`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-goog-api-key": env.GEMINI_API_KEY || "",
+      "user-agent": "idea-machine-worker/1.0",
+    },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      generationConfig: {
+        responseModalities: ["TEXT", "IMAGE"],
+        imageConfig: { aspectRatio: "1:1" },
+      },
+    }),
+  });
+  const raw = await res.text();
+  if (!res.ok) throw new Error(`Gemini generateContent returned HTTP ${res.status}: ${raw.slice(0, 200)}`);
+  const data = JSON.parse(raw);
+  const candidate = data && Array.isArray(data.candidates) ? data.candidates[0] : null;
+  const parts = candidate && candidate.content && Array.isArray(candidate.content.parts) ? candidate.content.parts : [];
+  for (const part of parts) {
+    if (!part || part.thought) continue;
+    const inline = part.inlineData || part.inline_data;
+    if (!inline || typeof inline.data !== "string") continue;
+    const base64 = inline.data.trim();
+    if (base64.length > 1000 && /^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
+      const declared = String(inline.mimeType || inline.mime_type || "").toLowerCase();
+      const mimeType = GEMINI_IMAGE_MIME_TYPES.includes(declared) ? declared : sniffImageMime(base64);
+      return { base64, mimeType };
+    }
+  }
+  throw new Error("Gemini generateContent returned no inline image.");
+}
+
+function pollinationsFallbackUrl(prompt) {
+  const seed = Math.floor(Math.random() * 1000000);
+  return `${POLLINATIONS_URL}/${encodeURIComponent(prompt)}?width=768&height=768&nologo=true&seed=${seed}`;
+}
+
+// Any Gemini failure (missing key, HTTP error, blocked prompt, unusable data, deadline) falls back
+// to a keyless Pollinations URL the browser loads directly, so the request still succeeds.
 async function generateImage(env, topic, kind, deadline) {
   const prompt = buildImagePrompt(topic, kind);
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let result;
-    try {
-      result = await withDeadline(() => env.AI.run(IMAGE_MODEL, { prompt, steps: IMAGE_STEPS }), deadline, "timeout");
-    } catch (err) {
-      if (err && err.code === "timeout") throw err;
-      console.error("Image model call failed:", err && err.message ? err.message : err);
-      continue;
-    }
-
-    const rawImage = result && typeof result.image === "string" ? result.image.trim() : "";
-    const base64 = rawImage.replace(/^data:image\/[a-z+.-]+;base64,/i, "");
-    if (base64.length > 1000 && /^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
-      return { base64, mimeType: sniffImageMime(base64) };
-    }
-    console.error("Image model returned unusable image data.");
+  try {
+    return await withDeadline(() => requestGeminiImage(env, prompt), deadline, "timeout");
+  } catch (err) {
+    console.error("Gemini image call failed; falling back to Pollinations:", err && err.message ? err.message : err);
   }
-
-  throw failure("image", "Image generation failed.");
+  return { url: pollinationsFallbackUrl(prompt) };
 }
 
 async function timed(label, promise) {

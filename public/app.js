@@ -168,11 +168,17 @@
 
     const image = payload.image;
     if (!image || typeof image !== "object") return { ok: false, reason: "cover image was missing" };
-    if (!COVER_MIME_TYPES.includes(image.mimeType)) {
-      return { ok: false, reason: "cover image type was not supported" };
-    }
-    if (typeof image.base64 !== "string" || !image.base64 || !BASE64_PATTERN.test(image.base64)) {
-      return { ok: false, reason: "cover image data was invalid" };
+    if (typeof image.url === "string") {
+      if (!/^https:\/\/image\.pollinations\.ai\/prompt\/\S+$/.test(image.url)) {
+        return { ok: false, reason: "cover image URL was invalid" };
+      }
+    } else {
+      if (!COVER_MIME_TYPES.includes(image.mimeType)) {
+        return { ok: false, reason: "cover image type was not supported" };
+      }
+      if (typeof image.base64 !== "string" || !image.base64 || !BASE64_PATTERN.test(image.base64)) {
+        return { ok: false, reason: "cover image data was invalid" };
+      }
     }
 
     return { ok: true };
@@ -187,7 +193,9 @@
 
     coverMeta.textContent = "";
     coverImg.alt = `Generated cover art for the ${kit.kind} “${kit.topic}”`;
-    coverImg.src = `data:${kit.image.mimeType};base64,${kit.image.base64}`;
+    coverImg.src = kit.image.url
+      ? kit.image.url
+      : `data:${kit.image.mimeType};base64,${kit.image.base64}`;
 
     titlesList.replaceChildren(
       ...kit.titles.map((title, index) => {
@@ -384,7 +392,13 @@
       .replace(/^-+|-+$/g, "")
       .slice(0, 32)
       .replace(/-+$/g, "");
-    const extension = kit.image.mimeType === "image/png" ? "png" : kit.image.mimeType === "image/webp" ? "webp" : "jpg";
+    const extension = kit.image.url
+      ? "jpg"
+      : kit.image.mimeType === "image/png"
+        ? "png"
+        : kit.image.mimeType === "image/webp"
+          ? "webp"
+          : "jpg";
     return `idea-machine-${kit.kind}-${slug || "cover"}.${extension}`;
   }
 
@@ -401,6 +415,28 @@
 
   copyCover.button.addEventListener("click", async () => {
     if (!currentKit) return;
+    if (currentKit.image.url) {
+      try {
+        const res = await fetch(currentKit.image.url, { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        downloadBlob(await res.blob(), coverFilename(currentKit));
+        flashCopy(copyCover, {
+          state: "fallback",
+          label: "Downloaded",
+          message: "Image copy isn't available for this cover, so it was downloaded instead.",
+          tone: "warn",
+        });
+      } catch {
+        window.open(currentKit.image.url, "_blank", "noopener");
+        flashCopy(copyCover, {
+          state: "fallback",
+          label: "Opened",
+          message: "Opened the cover image in a new tab — long-press or right-click to save it.",
+          tone: "warn",
+        });
+      }
+      return;
+    }
     const { base64, mimeType } = currentKit.image;
     const canWriteImage = !!(
       window.isSecureContext &&
