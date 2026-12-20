@@ -95,27 +95,87 @@
     resultsEl.setAttribute("aria-busy", isLoading ? "true" : "false");
   }
 
-  function isValidPayload(payload) {
-    return (
-      !!payload &&
-      typeof payload === "object" &&
-      typeof payload.topic === "string" &&
-      (payload.kind === "song" || payload.kind === "film") &&
-      Array.isArray(payload.titles) &&
-      payload.titles.length === 5 &&
-      payload.titles.every((title) => typeof title === "string" && title.trim().length > 0) &&
-      typeof payload.description === "string" &&
-      payload.description.trim().length > 0 &&
-      Array.isArray(payload.hashtags) &&
-      payload.hashtags.length >= 10 &&
-      payload.hashtags.length <= 15 &&
-      payload.hashtags.every((tag) => typeof tag === "string" && tag.startsWith("#")) &&
-      !!payload.image &&
-      typeof payload.image.base64 === "string" &&
-      payload.image.base64.length > 0 &&
-      typeof payload.image.mimeType === "string" &&
-      payload.image.mimeType.startsWith("image/")
-    );
+  const MAX_TITLE_LENGTH = 120;
+  const MIN_DESCRIPTION_WORDS = 80;
+  const MAX_DESCRIPTION_WORDS = 120;
+  const MIN_HASHTAGS = 10;
+  const MAX_HASHTAGS = 15;
+  const COVER_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
+  const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
+  // Mirrors the Worker's normalization/validation so a malformed 200 payload is never rendered.
+  function normalizeTitle(raw) {
+    return raw
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^(?:\d+[.)\]]|[-*\u2022])\s+/, "")
+      .replace(/^["'\u201c\u201d\u2018\u2019]+|["'\u201c\u201d\u2018\u2019]+$/g, "")
+      .trim();
+  }
+
+  function normalizeHashtags(raw) {
+    const seen = new Set();
+    const tags = [];
+    for (const item of raw) {
+      if (typeof item !== "string") return null;
+      const cleaned = item.trim().replace(/^#+/, "").replace(/[^\p{L}\p{N}_]/gu, "");
+      if (!cleaned) return null;
+      const key = cleaned.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        tags.push(`#${cleaned}`);
+      }
+    }
+    return tags;
+  }
+
+  function validateKitPayload(payload) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return { ok: false, reason: "response was not an object" };
+    }
+    if (typeof payload.topic !== "string" || !payload.topic.trim()) {
+      return { ok: false, reason: "topic was empty" };
+    }
+    if (payload.kind !== "song" && payload.kind !== "film") {
+      return { ok: false, reason: "kind was missing" };
+    }
+
+    if (!Array.isArray(payload.titles) || payload.titles.length !== 5) {
+      return { ok: false, reason: "titles must be exactly 5 items" };
+    }
+    for (const raw of payload.titles) {
+      if (typeof raw !== "string") return { ok: false, reason: "every title must be text" };
+      const title = normalizeTitle(raw);
+      if (!title) return { ok: false, reason: "every title must be nonempty" };
+      if (title.length > MAX_TITLE_LENGTH) {
+        return { ok: false, reason: `titles must be ${MAX_TITLE_LENGTH} characters or fewer` };
+      }
+    }
+
+    if (typeof payload.description !== "string") return { ok: false, reason: "description was missing" };
+    const description = payload.description.replace(/\s+/g, " ").trim();
+    const words = description ? description.split(" ").length : 0;
+    if (words < MIN_DESCRIPTION_WORDS || words > MAX_DESCRIPTION_WORDS) {
+      return { ok: false, reason: `description must be ${MIN_DESCRIPTION_WORDS}-${MAX_DESCRIPTION_WORDS} words` };
+    }
+
+    if (!Array.isArray(payload.hashtags)) return { ok: false, reason: "hashtags were missing" };
+    const hashtags = normalizeHashtags(payload.hashtags);
+    if (!hashtags) return { ok: false, reason: "every hashtag must be a nonempty tag" };
+    if (hashtags.length < MIN_HASHTAGS || hashtags.length > MAX_HASHTAGS) {
+      return { ok: false, reason: `hashtags must be ${MIN_HASHTAGS}-${MAX_HASHTAGS} unique tags` };
+    }
+
+    const image = payload.image;
+    if (!image || typeof image !== "object") return { ok: false, reason: "cover image was missing" };
+    if (!COVER_MIME_TYPES.includes(image.mimeType)) {
+      return { ok: false, reason: "cover image type was not supported" };
+    }
+    if (typeof image.base64 !== "string" || !image.base64 || !BASE64_PATTERN.test(image.base64)) {
+      return { ok: false, reason: "cover image data was invalid" };
+    }
+
+    return { ok: true };
   }
 
   function renderKit(kit, elapsedSeconds) {
@@ -222,8 +282,9 @@
         throw new Error(message);
       }
 
-      if (!isValidPayload(payload)) {
-        throw new Error("The server returned an incomplete kit. Please try generating again.");
+      const validation = validateKitPayload(payload);
+      if (!validation.ok) {
+        throw new Error(`The server returned an invalid kit (${validation.reason}). Please try again.`);
       }
 
       const elapsedSeconds = (performance.now() - startedAt) / 1000;

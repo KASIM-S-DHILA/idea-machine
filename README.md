@@ -52,13 +52,14 @@ idea-machine/
   - `description`: string, 80–120 words after whitespace normalization.
   - `hashtags`: 10–15 unique tags (case-insensitive); trimmed, leading `#` enforced, characters restricted to letters/digits/underscore, duplicates dropped before counting.
   - `image`: nonempty base64 string (validated against the base64 alphabet, data-URI prefix stripped if present) plus a sniffed `mimeType` (`image/jpeg`, `image/png`, or `image/webp`). Image generation is retried once on a failed or unusable response.
-- **Latency guard:** every model call is bounded by the shared deadline; exceeding it returns `504` with a readable message instead of hanging.
+- **Latency guard:** every model call is bounded by the shared deadline; the deadline is checked *before* each call (initial or retry) is dispatched, so an exhausted budget never starts a new model call and returns `504` with a readable message instead of hanging.
+- **Client check:** the page re-applies the same validation rules to any `200` payload before rendering; a malformed payload shows an inline error and leaves previous results untouched.
 
 ## API contract
 
 ### `POST /api/generate`
 
-Request headers: `Content-Type: application/json`. Body (max 2048 characters):
+Request headers: `Content-Type: application/json` (an optional charset parameter such as `application/json; charset=utf-8` is accepted; a missing or different media type returns `415`). Body (max 2048 UTF-8 bytes):
 
 ```json
 {
@@ -100,16 +101,17 @@ Errors — all return JSON `{ "error": "<readable message>" }` with no stack tra
 
 | Status | When |
 | --- | --- |
-| `400` | Body too large, invalid JSON, body not an object, `topic` missing/not a string/empty/over 160 characters, or `kind` not `"song"`/`"film"` |
+| `400` | Body larger than 2048 UTF-8 bytes, invalid JSON, body not an object, `topic` missing/not a string/empty/over 160 characters, or `kind` not `"song"`/`"film"` |
 | `404` | Unknown path under `/api/*` |
 | `405` | Method other than `POST` on `/api/generate` (includes `Allow: POST`) |
+| `415` | `POST /api/generate` without `Content-Type: application/json` (an optional charset parameter is allowed) |
 | `502` | Text model call/validation failed after the single repair retry, image model failed after its retry, or both failed |
 | `504` | Generation exceeded the 13.5 s internal deadline |
 | `500` | Unexpected Worker error |
 
 ## Local development and deployment
 
-Prerequisites: Node.js 20+, a Cloudflare account with Workers and Workers AI enabled, and Wrangler authenticated (`npx wrangler login`). No API tokens, keys, secrets, or `.dev.vars` file are required — the Worker only uses the `AI` binding declared in `wrangler.jsonc`.
+Prerequisites: Node.js 22.19+ (the minimum required by the locked Wrangler 4.176.0, also declared in `package.json` `engines`), a Cloudflare account with Workers and Workers AI enabled, and Wrangler authenticated (`npx wrangler login`). No API tokens, keys, secrets, or `.dev.vars` file are required — the Worker only uses the `AI` binding declared in `wrangler.jsonc`.
 
 ```bash
 npm install
@@ -127,4 +129,4 @@ Wrangler login state lives outside the repository (`~/.config/.wrangler/`), and 
 - **Image size and seed are not configurable on this binding.** 1024×1024 is the model's fixed default output here and randomness comes from calling it unseeded.
 - **Clipboard image copy depends on the browser.** It needs HTTPS, `navigator.clipboard.write`, and `ClipboardItem` (current Chrome, Edge, Safari, Firefox). Otherwise the cover downloads instead and a visible status explains the fallback.
 - **No auth, rate limiting, persistence, or history.** It is a stateless public demo: anyone can call the API and Workers AI usage is billed to the Worker owner.
-- **Request limits:** topic is capped at 160 characters and the JSON body at 2048 characters.
+- **Request limits:** topic is capped at 160 characters and the JSON body at 2048 UTF-8 bytes.

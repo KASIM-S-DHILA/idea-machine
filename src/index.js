@@ -2,7 +2,7 @@ const TEXT_MODEL = "@cf/openai/gpt-oss-20b";
 const IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 
 const MAX_TOPIC_LENGTH = 160;
-const MAX_BODY_CHARS = 2048;
+const MAX_BODY_BYTES = 2048;
 const KINDS = ["song", "film"];
 
 const TITLE_COUNT = 5;
@@ -36,14 +36,27 @@ function failure(code, message) {
   return error;
 }
 
-function withDeadline(promise, deadline, code) {
+// `task` is a thunk so the model call is only dispatched after the budget check; once the
+// deadline has passed no call is made. Promise.race subscribes to both sides, so a late
+// rejection from an in-flight call after a timeout stays handled.
+function withDeadline(task, deadline, code) {
   const remaining = deadline - Date.now();
   if (remaining <= 0) return Promise.reject(failure(code, "Generation budget exhausted."));
+  let call;
+  try {
+    call = Promise.resolve(task());
+  } catch (err) {
+    return Promise.reject(err);
+  }
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => reject(failure(code, "Generation deadline exceeded.")), remaining);
   });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([call, timeout]).finally(() => clearTimeout(timer));
+}
+
+function isJsonContentType(header) {
+  return typeof header === "string" && header.split(";")[0].trim().toLowerCase() === "application/json";
 }
 
 function validateInput(body) {
@@ -240,12 +253,13 @@ async function generateText(env, topic, kind, deadline) {
       // gpt-oss on Workers AI accepts and returns the Responses API shape; reasoning effort is
       // only honoured in this shape (the chat-style `messages` input ignores it and burns the budget).
       result = await withDeadline(
-        env.AI.run(TEXT_MODEL, {
-          input: messages,
-          temperature: 1.0,
-          max_output_tokens: 2560,
-          reasoning: { effort: "low" },
-        }),
+        () =>
+          env.AI.run(TEXT_MODEL, {
+            input: messages,
+            temperature: 1.0,
+            max_output_tokens: 2560,
+            reasoning: { effort: "low" },
+          }),
         deadline,
         "timeout",
       );
@@ -286,7 +300,7 @@ async function generateImage(env, topic, kind, deadline) {
   for (let attempt = 0; attempt < 2; attempt++) {
     let result;
     try {
-      result = await withDeadline(env.AI.run(IMAGE_MODEL, { prompt, steps: IMAGE_STEPS }), deadline, "timeout");
+      result = await withDeadline(() => env.AI.run(IMAGE_MODEL, { prompt, steps: IMAGE_STEPS }), deadline, "timeout");
     } catch (err) {
       if (err && err.code === "timeout") throw err;
       console.error("Image model call failed:", err && err.message ? err.message : err);
@@ -320,10 +334,20 @@ async function handleGenerate(request, env) {
   if (request.method !== "POST") {
     return jsonResponse({ error: "Method not allowed. Use POST." }, 405, { allow: "POST" });
   }
+  if (!isJsonContentType(request.headers.get("content-type"))) {
+    return jsonResponse(
+      { error: 'Content-Type must be application/json (for example "application/json; charset=utf-8").' },
+      415,
+    );
+  }
 
+  const declaredLength = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    return jsonResponse({ error: `Request body must be ${MAX_BODY_BYTES} bytes or fewer.` }, 400);
+  }
   const rawBody = await request.text().catch(() => "");
-  if (rawBody.length > MAX_BODY_CHARS) {
-    return jsonResponse({ error: `Request body must be ${MAX_BODY_CHARS} bytes or fewer.` }, 400);
+  if (new TextEncoder().encode(rawBody).length > MAX_BODY_BYTES) {
+    return jsonResponse({ error: `Request body must be ${MAX_BODY_BYTES} bytes or fewer.` }, 400);
   }
   let body;
   try {
